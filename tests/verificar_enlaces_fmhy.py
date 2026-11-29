@@ -28,6 +28,33 @@ def extraer_urls() -> list[tuple[str, str]]:
     return urls
 
 
+def es_error_de_red(msg: str) -> bool:
+    """True si el fallo es del camino (DNS, TLS, tiempo agotado) y no del enlace.
+
+    La diferencia importa y el script no la hacía: un 404 significa «esta dirección ya no existe,
+    hay que cambiarla» y un tiempo agotado significa «no he podido preguntar». Mezclarlos deja al
+    que lo lanza sin saber si tiene que editar un archivo o esperar a que vuelva la red; y como el
+    fallo es el mismo código de salida, lo normal es dejar de lanzarlo. Pasó el 2026-11-29: el
+    script decía «2 de 120 fallos» y ni sqlite.org ni patterns.dev estaban rotos, sino que no
+    resolvían desde esa máquina.
+    """
+    return any(
+        señal in msg
+        for señal in (
+            "timed out",
+            "Name or service not known",
+            "Temporary failure in name resolution",
+            "Connection refused",
+            "Connection reset",
+            "Network is unreachable",
+            "SSLError",
+            "handshake",
+            "certificate",
+            "[Errno -",
+        )
+    )
+
+
 def comprobar_http(item: tuple[str, str]) -> tuple[str, str, int, str]:
     origen, url = item
     for metodo in ("HEAD", "GET"):
@@ -77,14 +104,29 @@ def main() -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
         resultados = list(ex.map(comprobar_http, urls))
 
-    fallos = [r for r in resultados if not (200 <= r[2] < 400)]
-    for origen, url, code, msg in fallos:
+    # RK --> roto ≠ no comprobable. Solo lo primero tumba la salida.
+    todos = [r for r in resultados if not (200 <= r[2] < 400)]
+    rotos = [r for r in todos if not es_error_de_red(r[3])]
+    sin_comprobar = [r for r in todos if es_error_de_red(r[3])]
+
+    for origen, url, code, msg in rotos:
         print(f"FALLO HTTP ({code} {msg}): {url} [{origen}]")
-    if fallos:
-        print(f"Total fallos online: {len(fallos)} / {len(resultados)}")
+    if sin_comprobar:
+        # Se declaran y no se esconden: si son muchos, la red del que lo lanza no sirve y tiene
+        # que saberlo antes de creerse el resultado.
+        print(f"NO SE PUDO COMPROBAR ({len(sin_comprobar)}) — no es un enlace roto, es la red:")
+        for origen, url, code, msg in sin_comprobar:
+            print(f"  · {url} [{origen}] → {msg}")
+
+    vivos = len(resultados) - len(todos)
+    print(f"online: {vivos} activos · {len(rotos)} rotos · {len(sin_comprobar)} sin comprobar de {len(resultados)}")
+    if rotos:
         return 1
-    print(f"OK (online): {len(resultados)}/{len(resultados)} URLs activas (2xx/3xx).")
+    if sin_comprobar and len(sin_comprobar) == len(resultados):
+        print("FALLO: no se ha podido comprobar ni una URL; la red de esta máquina no sirve para esto.")
+        return 2
     return 0
+    # RK <--
 
 
 if __name__ == "__main__":
